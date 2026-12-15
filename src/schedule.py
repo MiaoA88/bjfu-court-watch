@@ -11,7 +11,7 @@
 运行语义（只查本周还没过去的那些周几）：
   * 当前产品策略只查本周，不假设学校未来一定按同一放场规则运行。
   * 因此每条规则映射到"本周的那一天"（周一起算），且必须不早于今天；
-  * 周一运行会一次查到本周所有配置的周几，周中只查剩下的，周日之后自然空转；
+  * 今天只保留未结束的窗口。本周已无目标时跳过查询；
   * 表不会被"本周过去了"清空，下周一自动重新生效。
 
 外部 cron 每天触发，可生成北京时间或 UTC 的小时范围；
@@ -27,7 +27,9 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
 
 from .matcher import parse_windows
-from .timeutil import active_window, weekday_cn
+from .timeutil import DEFAULT_ACTIVE_HOURS, TZ, active_window, in_active_window, weekday_cn
+
+DEFAULT_INTERVAL_MINUTES = 5
 
 WEEKDAY_NAMES = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
 
@@ -95,21 +97,18 @@ def parse_schedule(raw: Any) -> list[Rule]:
 
 
 def plan_targets(rules: Iterable[Rule], moment: datetime) -> list[Target]:
-    """把盯场表映射成本次真正要查的日期。
-
-    按本项目的本周查询策略，在本周（周一起算）里取：
-    该周几对应本周的那一天，且不早于今天；本周已经过去的周几直接跳过，
-    因为那天的场次已经开场、也约不上了。
-    """
-    from .timeutil import TZ
-    today = moment.astimezone(TZ).date()
+    """只查询本周剩余日期，今天已结束的窗口无需请求。"""
+    local = moment.astimezone(TZ)
+    today = local.date()
     week_start = today - timedelta(days=today.isoweekday() - 1)
     merged: dict[date, list[tuple[time, time]]] = {}
     for rule in rules:
         day = week_start + timedelta(days=rule.weekday - 1)
         if day < today:
             continue
-        merged.setdefault(day, []).extend(rule.windows)
+        for start, end in rule.windows:
+            if day > today or end > local.time():
+                merged.setdefault(day, []).append((start, end))
     return [Target(date=day, windows=_dedupe_sorted(windows)) for day, windows in sorted(merged.items())]
 
 
@@ -134,13 +133,6 @@ def fingerprint(rules: Iterable[Rule]) -> str:
 
 
 # --------------------------------------------------------------------- cron 推导
-#
-# 计费口径（重要）：GitHub 按 **job** 向上取整到整分钟，所以我们每次 14–33 秒的运行
-# 都记 1 分钟。额度约束因此是"每月运行次数 ≤ 2000"，与单次跑多久基本无关。
-# 下面几个函数就是为了在改窗口/间隔前先把这笔账算清楚。
-
-FREE_MINUTES_PER_MONTH = 2000
-
 
 def runs_per_hour(interval: int) -> int:
     """cron 的 */N 在每小时实际触发几次（N 不整除 60 时不是 60/N）。"""
@@ -151,31 +143,33 @@ def runs_per_hour(interval: int) -> int:
     return len(range(0, 60, interval))
 
 
-def window_hours(active_hours: tuple[str, str] = ("09:00", "22:00")) -> int:
+def window_hours(active_hours: tuple[str, str] = DEFAULT_ACTIVE_HOURS) -> int:
     start, end = active_window(active_hours)
     if end > start:
         return end.hour - start.hour
     return (24 - start.hour) + end.hour
 
 
-def daily_runs(active_hours: tuple[str, str] = ("09:00", "22:00"), interval: int = 15) -> int:
+def daily_runs(
+    active_hours: tuple[str, str] = DEFAULT_ACTIVE_HOURS, interval: int = DEFAULT_INTERVAL_MINUTES,
+) -> int:
     return runs_per_hour(interval) * window_hours(active_hours)
 
 
-def monthly_minutes(
-    active_hours: tuple[str, str] = ("09:00", "22:00"),
-    interval: int = 15,
+def monthly_runs(
+    active_hours: tuple[str, str] = DEFAULT_ACTIVE_HOURS,
+    interval: int = DEFAULT_INTERVAL_MINUTES,
     *,
     days: int = 31,
     extra_runs: int = 0,
 ) -> int:
-    """按 job 取整口径估算每月消耗的分钟数。days 默认取最长的 31 天。"""
+    """估算每月计划运行次数，默认按 31 天计算。"""
     return daily_runs(active_hours, interval) * days + extra_runs
 
 
 def cron_expression(
-    active_hours: tuple[str, str] = ("10:00", "23:00"),
-    interval: int = 5,
+    active_hours: tuple[str, str] = DEFAULT_ACTIVE_HOURS,
+    interval: int = DEFAULT_INTERVAL_MINUTES,
     *,
     utc: bool = True,
 ) -> str:
@@ -201,7 +195,6 @@ def cron_expression(
 
 def remaining_runs(moment: datetime, active_hours, interval: int) -> int:
     """今日当前分钟之后的计划触发数，按 cron */N 每小时重新计数。"""
-    from .timeutil import TZ, in_active_window
     local = moment.astimezone(TZ)
     midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
     return sum(

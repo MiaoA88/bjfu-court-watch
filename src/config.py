@@ -7,7 +7,7 @@ from typing import Any
 
 import yaml
 
-from .schedule import parse_schedule, runs_per_hour
+from .schedule import DEFAULT_INTERVAL_MINUTES, parse_schedule, runs_per_hour
 from .timeutil import DEFAULT_ACTIVE_HOURS, active_window
 
 DEFAULT_CONFIG = "config.yaml"
@@ -30,7 +30,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
     start, end = active_window(hours)
     if start == end or start.minute or end.minute:
         raise ValueError("active_hours 起止必须不同且为整点（支持跨午夜）")
-    interval = cfg.get("scan_interval_minutes", 5)
+    interval = cfg.get("scan_interval_minutes", DEFAULT_INTERVAL_MINUTES)
     _integer(interval, "scan_interval_minutes")
     runs_per_hour(interval)
     venue = cfg.get("venue", {})

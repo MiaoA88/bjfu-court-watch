@@ -23,8 +23,11 @@ def test_released_slot_retries_until_delivery(tmp_path, monkeypatch, mode):
         monkeypatch.setattr(h.recorder, "send", fail)
     else:
         h.recorder.delivers = False
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     rc, _ = h.run([cell(21)])
     assert rc == (1 if mode == "failure" else 0)
+    assert ("空场推送失败" if mode == "failure" else "未配置推送") in summary.read_text(encoding="utf-8")
     saved = State.load(tmp_path / "state.json")
     assert cell(21).key(54) not in saved.notified
     monkeypatch.setattr(h.recorder, "send", original)
@@ -72,7 +75,10 @@ def test_dry_run_does_not_change_persisted_state(tmp_path, monkeypatch):
     h.slots = [cell(21)]
     args = argparse.Namespace(config=str(h.cfg), now="2026-11-02T15:00:00", dry_run=True, sleep_between=0)
     monkeypatch.setattr(cli, "build_notifier", lambda *a, **k: ConsoleNotifier())
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     assert cli.cmd_watch(args) == 0
+    assert not summary.exists()
     assert path.read_bytes() == before
 
 

@@ -1,20 +1,15 @@
-"""守住 config.yaml 与 watch.yml 的一致性。
-
-cron 的小时范围是从 config 的 active_hours 推导出来的；一旦有人只改了一边，
-线上就会"该跑的时候没跑"或"不该跑的时候空跑"，而且不会有任何告警。
-"""
+"""检查外部调度入口、状态缓存和离线验证工作流。"""
 
 from pathlib import Path
 
 import yaml
 
-from src.schedule import FREE_MINUTES_PER_MONTH, cron_expression, monthly_minutes, parse_schedule
-from src.timeutil import DEFAULT_ACTIVE_HOURS
+from src.schedule import cron_expression, parse_schedule
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "config.yaml"
 WORKFLOW = ROOT / ".github" / "workflows" / "watch.yml"
-CONFIG_CHECK = ROOT / ".github" / "workflows" / "config-check.yml"
+TESTS = ROOT / ".github" / "workflows" / "tests.yml"
 
 
 def all_workflows() -> list[Path]:
@@ -50,24 +45,6 @@ def test_scan_interval_is_sane_for_external_cron():
     assert cron_expression(tuple(config["active_hours"]), interval, utc=False)
 
 
-def test_config_stays_within_actions_quota():
-    """public 仓库不计分钟，额度不再是硬约束；这里只在私有仓库口径下做提示。"""
-    config = load_yaml(CONFIG)
-    active_hours = tuple(config.get("active_hours") or DEFAULT_ACTIVE_HOURS)
-    interval = int(config.get("scan_interval_minutes", 5))
-    per_month = monthly_minutes(active_hours, interval)
-    if per_month > FREE_MINUTES_PER_MONTH:
-        print(
-            f"\n[提示] 当前配置约 {per_month} 分钟/月，私有仓库会超限；"
-            "public 仓库不计分钟，无需处理。"
-        )
-
-
-def test_workflow_has_manual_dispatch():
-    workflow = load_yaml(WORKFLOW)
-    assert "workflow_dispatch" in trigger_block(workflow)
-
-
 def test_workflow_passes_all_three_secrets():
     workflow = load_yaml(WORKFLOW)
     steps = workflow["jobs"]["watch"]["steps"]
@@ -84,14 +61,6 @@ def test_workflows_are_valid_yaml():
         assert workflow.get("jobs")
 
 
-def test_config_check_has_no_repository_write_side_effects():
-    workflow = load_yaml(CONFIG_CHECK)
-    assert workflow["permissions"]["contents"] == "read"
-    runs = " ".join(str(s.get("run", "")) for s in workflow["jobs"]["check"]["steps"])
-    assert "git push" not in runs
-    assert "git commit" not in runs
-
-
 def test_state_is_saved_on_failed_watch_and_reruns():
     steps = load_yaml(WORKFLOW)["jobs"]["watch"]["steps"]
     restore = next(s for s in steps if s.get("uses") == "actions/cache/restore@v4")
@@ -102,22 +71,16 @@ def test_state_is_saved_on_failed_watch_and_reruns():
     assert restore["with"]["key"] == save["with"]["key"]
 
 
-def test_config_check_triggers_on_config_push():
-    """config.yaml 一推送就该立即跑一次，不必等定时任务。"""
-    workflow = load_yaml(CONFIG_CHECK)
+def test_ci_runs_offline_tests_and_config_check_without_announcement():
+    workflow = load_yaml(TESTS)
     trigger = trigger_block(workflow)
-    assert "push" in trigger, "缺少 push 触发"
-    assert workflow["jobs"] and "config.yaml" in " ".join(
-        str(p) for p in trigger["push"]["paths"]
-    )
-    assert "workflow_dispatch" in trigger, "保留手动触发便于排查"
-
-
-def test_config_check_only_validates_without_announcement():
-    steps = load_yaml(CONFIG_CHECK)["jobs"]["check"]["steps"]
-    runs = " ".join(str(s.get("run", "")) for s in steps)
-    assert "src.cli check" in runs
-    assert "src.cli announce" not in runs
+    assert {"push", "pull_request", "workflow_dispatch"} <= trigger.keys()
+    assert "paths" not in (trigger["push"] or {})
+    assert workflow["permissions"]["contents"] == "read"
+    steps = workflow["jobs"]["pytest"]["steps"]
+    runs = " ".join(str(step.get("run", "")) for step in steps)
+    assert "-m pytest" in runs and "src.cli check" in runs
+    assert all(cmd not in runs for cmd in ("git push", "git commit", "src.cli announce", "src.cli watch"))
     assert all("WXPUSHER_SPT" not in step.get("env", {}) for step in steps)
 
 

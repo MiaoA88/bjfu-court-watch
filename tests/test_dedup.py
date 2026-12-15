@@ -1,8 +1,8 @@
 """去重语义：只在"占用 → 空闲"或"首次发现"时通知。
 
 用户提的两个关键场景：
-  A. 先报 21:00-22:00 @6号场，下一轮 20:00-21:00 也空了 → 应该通知
-  B. 先报 21:00-22:00 @6号场，下一轮 21:00-22:00 @5号场 也空了 → 应该通知
+  A. 先报 21:00–22:00 @6号场，下一轮 20:00–21:00 也空了 → 应该通知
+  B. 先报 21:00–22:00 @6号场，下一轮 21:00–22:00 @5号场 也空了 → 应该通知
   C. 已报的格子被抢走、之后又释放 → 应该再通知
   D. 一直空着没被抢的格子 → 不应每轮重复通知
   E. 连续段边界漂移（20:00-22:00 变成只剩 21:00）→ 不应误报
@@ -91,19 +91,19 @@ def test_scenario_a_new_earlier_slot_is_notified(tmp_path, monkeypatch):
 
     h.run([cell(21)])
     assert len(h.recorder.hit_titles) == 1, "首次应通知 21:00"
-    assert "21:00-22:00" in h.recorder.sent[-1][1]
+    assert "21:00–22:00" in h.recorder.sent[-1][1]
 
     # 再加一个 20:00 的格子（21:00 仍空着）
     _, new = h.run([cell(20), cell(21)])
     assert new == 1, "新释放的 20:00 应该再通知一次"
-    assert "20:00-21:00" in h.recorder.sent[-1][1]
-    assert "21:00-22:00" in h.recorder.sent[-1][1]  # 旧空场也列入当前全部空场
+    assert "20:00–21:00" in h.recorder.sent[-1][1]
+    assert "21:00–22:00" in h.recorder.sent[-1][1]  # 旧空场也列入当前全部空场
 
 
 def test_scenario_b_another_court_same_span_is_notified(tmp_path, monkeypatch):
     """已报 21:00@6号，下一轮 21:00@5号 也空 → 要通知。
 
-    两段互不相连，所以新消息只包含 5 号那块。
+    正文同时展示两块场地，只加粗新增的 5 号场。
     """
     h = Harness(tmp_path, monkeypatch)
 
@@ -113,7 +113,7 @@ def test_scenario_b_another_court_same_span_is_notified(tmp_path, monkeypatch):
     _, new = h.run([cell(21, "6号塑胶场地"), cell(21, "5号塑胶场地")])
     assert new == 1, "同段另一块场地变空，应通知"
     body = h.recorder.sent[-1][1]
-    assert "5号塑胶场地" in body
+    assert "**5号场**、6号场" in body
 
 
 def test_scenario_c_released_again_is_notified(tmp_path, monkeypatch):
@@ -146,7 +146,7 @@ def test_scenario_d_steady_free_cell_is_silent(tmp_path, monkeypatch):
 
 
 def test_scenario_e_span_boundary_drift_no_false_alarm(tmp_path, monkeypatch):
-    """20:00-22:00 连续段因邻段被占缩成 21:00-22:00，不应误报。"""
+    """20:00-22:00 连续段因邻段被占缩成 21:00–22:00，不应误报。"""
     h = Harness(tmp_path, monkeypatch)
 
     h.run([cell(20), cell(21)])
@@ -175,9 +175,9 @@ def test_unconstrained_window_still_requires_new_cell(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("slots,expected", [
-    ([cell(19)], "🏸 周一的19:00-20:00有空场"),
-    ([cell(19), cell(19, "5号塑胶场地")], "🏸 周一的19:00-20:00等有多个空场"),
-    ([cell(20), cell(19)], "🏸 周一的19:00-20:00等有多个空场"),
+    ([cell(19)], "🏸 周一 19:00–20:00 1 个新增空场"),
+    ([cell(19), cell(19, "5号塑胶场地")], "🏸 周一 19:00–20:00 等 2 个新增空场"),
+    ([cell(20), cell(19)], "🏸 周一 19:00–20:00 等 2 个新增空场"),
 ])
 def test_title_counts_independent_cells(tmp_path, monkeypatch, slots, expected):
     h = Harness(tmp_path, monkeypatch)
@@ -192,5 +192,5 @@ def test_new_cell_uses_full_run_for_minimum_but_only_notifies_new_cell(tmp_path,
     h.cfg.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     assert h.run([cell(19), cell(20)])[1] == 1
     assert h.run([cell(19), cell(20), cell(21)])[1] == 1
-    assert h.recorder.hit_titles[-1] == "🏸 周一的21:00-22:00有空场"
+    assert h.recorder.hit_titles[-1] == "🏸 周一 21:00–22:00 1 个新增空场"
     assert h.run([cell(19), cell(20), cell(21)])[1] == 0

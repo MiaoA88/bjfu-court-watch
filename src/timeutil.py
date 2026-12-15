@@ -39,9 +39,7 @@ def active_window(active_hours=DEFAULT_ACTIVE_HOURS) -> tuple[time, time]:
 
 
 def in_active_window(moment: datetime, active_hours=DEFAULT_ACTIVE_HOURS) -> bool:
-    """左闭右开：09:00 开工，20:00 准时收工。
-
-    支持跨零点窗口（如 22:00-06:00），虽然本项目用不到。
+    """北京时间左闭右开，支持跨零点窗口（如 22:00-06:00）。
     """
     start, end = active_window(active_hours)
     local = moment.astimezone(TZ).time()

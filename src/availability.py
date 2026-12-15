@@ -34,7 +34,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
-from .ehall import EhallClient, EhallError, SchemaChanged
+from .ehall import BASE_URL, EhallClient, SchemaChanged
 from .matcher import Slot
 from .timeutil import TZ, now
 
@@ -255,6 +255,10 @@ def summarize_table(payload: Any) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------- 抓取
+def _page_params(hall_id: str | int, day: date, page_size: int) -> dict:
+    return {"hall_id": hall_id, "time": day.isoformat(), "p": 1, "page_size": page_size}
+
+
 def fetch_slots(
     client: EhallClient,
     *,
@@ -263,9 +267,7 @@ def fetch_slots(
     page_size: int = 20,
     available_status: int = AVAILABLE_STATUS,
 ) -> list[Slot]:
-    payload = client.data(
-        "GET", LIST_PAGE, params={"hall_id": hall_id, "time": day.isoformat(), "p": 1, "page_size": page_size}
-    )
+    payload = client.data("GET", LIST_PAGE, params=_page_params(hall_id, day, page_size))
     slots = parse_list_page(payload, day, available_status=available_status)
     if any(slot.date != day for slot in slots):
         raise SchemaChanged("接口返回的场次日期与请求日期不符")
@@ -281,6 +283,8 @@ def probe(
     *,
     out_dir: str | Path = "probe-out",
     days: int = 8,
+    page_size: int = 20,
+    available_status: int = AVAILABLE_STATUS,
     sleep_between: float = 0.6,
     sleep=None,
 ) -> list[dict[str, Any]]:
@@ -291,46 +295,38 @@ def probe(
     pause = sleep or _time_sleep
     base_day = now().date()
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    if client is not None:
+        out.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
     for offset in range(days):
         day = date.fromordinal(base_day.toordinal() + offset)
         record: dict[str, Any] = {"date": day.isoformat(), "offset": offset}
+        params = _page_params(hall_id, day, page_size)
         try:
             if client is None:
                 import requests
 
                 response = requests.get(
-                    f"https://ehall.bjfu.edu.cn{LIST_PAGE}",
-                    params={"hall_id": hall_id, "time": day.isoformat(), "p": 1, "page_size": 20},
-                    timeout=20,
-                    allow_redirects=False,
+                    f"{BASE_URL}{LIST_PAGE}", params=params, timeout=20, allow_redirects=False,
                 )
                 record["http"] = response.status_code
-                record["head"] = (response.text or "")[:120]
-                results.append(record)
-                continue
-
-            payload = client.data(
-                "GET", LIST_PAGE, params={"hall_id": hall_id, "time": day.isoformat(), "p": 1, "page_size": 20}
-            )
-            slots = parse_list_page(payload, day)
-            record["cells"] = len(slots)
-            record["available"] = sum(1 for s in slots if s.available)
-            record["status"] = summarize_table(payload)
-            if offset == 0:
-                file = out / f"list-page-{day.isoformat()}.json"
-                file.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-                record["saved"] = str(file)
-        except EhallError as exc:
-            record["error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                payload = client.data("GET", LIST_PAGE, params=params)
+                slots = parse_list_page(payload, day, available_status=available_status)
+                record["cells"] = len(slots)
+                record["available"] = sum(1 for s in slots if s.available)
+                record["status"] = summarize_table(payload)
+                if offset == 0:
+                    file = out / f"list-page-{day.isoformat()}.json"
+                    file.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+                    record["saved"] = str(file)
         except Exception as exc:  # 探测工具：不中断
             record["error"] = f"{type(exc).__name__}: {exc}"
 
         results.append(record)
         print(_format_record(record))
-        if sleep_between:
+        if sleep_between and offset < days - 1:
             pause(sleep_between)
     return results
 
@@ -340,7 +336,7 @@ def _format_record(record: dict[str, Any]) -> str:
     if "error" in record:
         return f"{head}  ! {record['error']}"
     if "http" in record:
-        return f"{head}  http={record['http']} {record.get('head', '')!r}"
+        return f"{head}  HTTP {record['http']}"
     line = f"{head}  格子={record.get('cells', 0):<4} 可约={record.get('available', 0):<4}"
     for name, info in (record.get("status") or {}).items():
         line += f"\n    {name}: 场地{info['courts']}×时段{info['spans']}={info['cells']} 格 {info['status']}"

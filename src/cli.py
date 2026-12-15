@@ -8,13 +8,13 @@ import logging
 import os
 import sys
 from datetime import datetime
-from time import monotonic
 from pathlib import Path
+from time import monotonic
 from typing import Any
+
+from .availability import AVAILABLE_STATUS, fetch_slots, probe
 from .config import DEFAULT_CONFIG, load_config
 from .dedup import pick_fresh as _pick_fresh
-from .messages import render_message
-from .availability import AVAILABLE_STATUS, fetch_slots, probe
 from .ehall import (
     BASE_URL,
     ApiError,
@@ -23,18 +23,21 @@ from .ehall import (
     SchemaChanged,
     TransportError,
 )
-from .matcher import Hit, Slot, drop_started, select
+from .matcher import Hit, Slot, cell_keys, drop_started, select
+from .messages import render_message
 from .notify import NotifyError, build_notifier
 from .schedule import (
+    DEFAULT_INTERVAL_MINUTES,
+    Target,
     cron_expression,
     daily_runs,
-    remaining_runs,
     describe,
     describes_targets,
     fingerprint,
-    monthly_minutes,
+    monthly_runs,
     parse_schedule,
     plan_targets,
+    remaining_runs,
 )
 from .state import State
 from .timeutil import DEFAULT_ACTIVE_HOURS, TZ, in_active_window, now, weekday_cn
@@ -83,9 +86,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
         notify_cfg.get("provider", "wxpusher_spt"), _env("WXPUSHER_SPT"),
         dry_run=args.dry_run,
     )
+    in_window = in_active_window(moment, active_hours)
+    result = "⚠️ 运行异常中断"
     try:
-        if not args.dry_run:
-            _heartbeat(moment, in_active_window(moment, active_hours), active_hours)
         _start_notice_if_needed(cfg, notifier, state, rules, targets, moment)
 
         current_fingerprint = fingerprint(rules)
@@ -95,46 +98,23 @@ def cmd_watch(args: argparse.Namespace) -> int:
             elif _announce_schedule(notifier, rules, moment):
                 state.schedule_fingerprint = current_fingerprint
 
-        if not in_active_window(moment, active_hours):
-            log.info("北京时间 %s 不在扫描窗口 %s-%s，本次不查询场地",
-                     moment.strftime("%Y-%m-%d %H:%M"), *active_hours)
+        if not in_window or not targets:
+            reason = "扫描窗口外" if not in_window else "本周已无有效目标时段"
+            result = f"⏸ 本轮跳过 · {reason}"
+            log.info("%s，本次不查询场地", reason)
             return 0
-        if not targets:
-            log.info("本周已无目标日期，本次不查询场地")
-            return 0
+
         log.info("本次要查：%s", describes_targets(targets))
-        venue = cfg.get("venue") or {}
-        hall_id = venue.get("hall_id", 54)
-        resource_ids = [str(x) for x in (venue.get("resource_ids") or [])]
+        hall_id = cfg.get("venue", {}).get("hall_id", 54)
         if state.scan_on != moment.date().isoformat():
             state.scan_on = moment.date().isoformat()
             state.scan_count = 0
         state.scan_count += 1
         started = monotonic()
-        hits: list[Hit] = []
-        all_slots: list[Slot] = []
         try:
-            # 缺 Cookie 与登录过期共用一次性提醒；普通接口错误只记日志。
-            client = build_client(cfg, require_cookie=False)
-            if client is None:
-                raise AuthExpired("缺少 EHALL_COOKIE")
-            for index, target in enumerate(targets):
-                slots = fetch_slots(
-                    client, hall_id=hall_id, day=target.date,
-                    page_size=int(venue.get("page_size", 20)),
-                    available_status=int(venue.get("available_status", AVAILABLE_STATUS)),
-                )
-                kept = _filter_slots(slots, resource_ids, moment)
-                all_slots.extend(kept)
-                hits.extend(select(
-                    kept, target_dates=[target.date], windows=list(target.windows),
-                    min_consecutive_slots=int((cfg.get("matching") or {}).get("min_consecutive_slots", 1)),
-                    include=venue.get("resource_name_include"),
-                    exclude=venue.get("resource_name_exclude"),
-                ))
-                if args.sleep_between and index < len(targets) - 1:
-                    _sleep(args.sleep_between)
+            pages = _fetch_days(cfg, targets, args.sleep_between)
         except AuthExpired as exc:
+            result = "⚠️ 本轮查询未完成 · 登录信息缺失或已失效 · 未发送空场提醒"
             log.error("登录状态失效：%s", exc)
             if not state.auth_alert_sent:
                 state.auth_alert_sent = _send_notice(
@@ -143,62 +123,104 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 )
             return 0
         except (ApiError, SchemaChanged, TransportError) as exc:
+            if isinstance(exc, TransportError):
+                reason = "网络或 HTTP 请求失败"
+            elif isinstance(exc, SchemaChanged):
+                reason = "接口数据格式异常"
+            else:
+                reason = "接口返回业务错误"
+            result = f"⚠️ 本轮查询未完成 · {reason} · 未发送空场提醒"
             log.error("查询失败：%s：%s", type(exc).__name__, exc)
             return 0
 
-        # 只有全部日期查询成功，才更新场地去重及登录恢复状态。
+        # 查询可能跨过开场时间，必须在合并连续场次和更新去重记录前统一过滤。
+        checked_at = _resolve_now(args.now)
+        all_slots, hits = _match_future(cfg, pages, checked_at)
         state.auth_alert_sent = False
         fresh = _pick_fresh(hits, all_slots, state, hall_id)
-        log.info("共查询 %d 格（%d 天），本次待推送 %d 格",
-                 len(all_slots), len(targets), sum(len(hit.slots) for hit in fresh))
-        scan_log = (
-            f"- 今日实际扫描：{state.scan_count} 次（含本次及失败尝试）\n"
-            f"- 今日剩余计划扫描：约 {remaining_runs(moment, active_hours, cfg.get('scan_interval_minutes', 5))} 次\n"
-            f"- 扫描窗口：{active_hours[0]}-{active_hours[1]}；计划间隔：{cfg.get('scan_interval_minutes', 5)} 分钟\n"
-            f"- 本次查询：{len(targets)} 个日期；检查 {len(all_slots)} 个未开始的目标资源格子\n"
-            f"- 当前空场：{len({s.key(hall_id) for h in hits for s in h.slots})} 格；新增空场：{sum(len(h.slots) for h in fresh)} 格\n"
-            f"- 本次扫描耗时：{monotonic() - started:.1f} 秒（不含通知投递）"
-        )
-        log.info("扫描记录：\n%s", scan_log)
+        fresh_keys = cell_keys(fresh, hall_id)
+        counts = f"当前空场 {len(cell_keys(hits, hall_id))} 格 · 新增 {len(fresh_keys)} 格"
+        stats = f"查询 {len(pages)} 天 · 检查 {len(all_slots)} 格 · 耗时 {monotonic() - started:.1f} 秒"
+        log.info("%s · %s", stats, counts)
         if not fresh:
+            result = f"✅ 扫描完成 · {stats} · {counts} · 无需推送"
             return 0
-        title, body = render_message(
-            fresh, hall_id, moment, notify_cfg.get("detail_url"), all_hits=hits, scan_log=scan_log,
-        )
+
+        interval = cfg.get("scan_interval_minutes", DEFAULT_INTERVAL_MINUTES)
+        remaining = remaining_runs(checked_at, active_hours, interval)
+        scan_log = f"今日第 {state.scan_count} 次扫描 · 剩余约 {remaining} 次  \n{stats}"
+        detail_url = notify_cfg.get("detail_url")
+        title, body = render_message(fresh, hall_id, checked_at, detail_url, all_hits=hits, scan_log=scan_log)
         try:
-            notifier.send(title, body, notify_cfg.get("detail_url"))
+            notifier.send(title, body, detail_url)
         except NotifyError as exc:
+            result = f"⚠️ 扫描完成 · {stats} · {counts} · 空场推送失败"
             log.error("推送失败：%s", exc)
             return 1
         if getattr(notifier, "delivers", False) and not args.dry_run:
-            for hit in fresh:
-                for slot in hit.slots:
-                    state.mark_notified(slot.key(hall_id), moment)
+            for key in fresh_keys:
+                state.mark_notified(key, checked_at)
+            result = f"✅ 扫描完成 · {stats} · {counts} · 空场投递成功"
+        else:
+            result = f"⚠️ 扫描完成 · {stats} · {counts} · 未配置推送，仅记录日志"
         return 0
     finally:
         if not args.dry_run:
             state.save(state_path)
+            _write_summary(moment, active_hours, result)
+
+
+def _fetch_days(cfg: dict, targets: list[Target], sleep_between: float) -> list[tuple[Target, list[Slot]]]:
+    """接口按整天返回。任何一天失败都不提交本轮观测。"""
+    client = build_client(cfg, require_cookie=False)
+    if client is None:
+        raise AuthExpired("缺少 EHALL_COOKIE")
+    venue = cfg.get("venue", {})
+    pages = []
+    for target in targets:
+        if pages and sleep_between:
+            _sleep(sleep_between)
+        slots = fetch_slots(
+            client, hall_id=venue.get("hall_id", 54), day=target.date,
+            page_size=venue.get("page_size", 20),
+            available_status=venue.get("available_status", AVAILABLE_STATUS),
+        )
+        pages.append((target, slots))
+    return pages
+
+
+def _match_future(
+    cfg: dict, pages: list[tuple[Target, list[Slot]]], moment: datetime,
+) -> tuple[list[Slot], list[Hit]]:
+    venue = cfg.get("venue", {})
+    resource_ids = {str(value) for value in venue.get("resource_ids", [])}
+    all_slots: list[Slot] = []
+    hits: list[Hit] = []
+    for target, slots in pages:
+        if resource_ids:
+            slots = [s for s in slots if s.resource_id.split("#", 1)[0] in resource_ids]
+        kept = drop_started(slots, moment)
+        all_slots.extend(kept)
+        hits.extend(select(
+            kept, target_dates=[target.date], windows=list(target.windows),
+            min_consecutive_slots=cfg.get("matching", {}).get("min_consecutive_slots", 1),
+            include=venue.get("resource_name_include"), exclude=venue.get("resource_name_exclude"),
+        ))
+    return all_slots, hits
 
 
 # --------------------------------------------------------------------- announce
 def cmd_announce(args: argparse.Namespace) -> int:
-    """配置一推送就把"当前生效的盯场表"发到手机。
-
-    独立于 watch；这条通知只确认仓库配置，不验证外部调度器的计划。
-    """
+    """手动预览或推送当前盯场表，不修改自动公告指纹。"""
     cfg = load_config(args.config)
-    try:
-        rules = parse_schedule(cfg.get("schedule"))
-    except ValueError as exc:
-        print(f"✗ schedule 配置有误：{exc}")
-        return 1
+    rules = parse_schedule(cfg.get("schedule"))
     if not rules:
         print("✗ schedule 为空")
         return 1
 
     moment = _resolve_now(args.now)
     active_hours = tuple(cfg.get("active_hours") or DEFAULT_ACTIVE_HOURS)
-    interval = int(cfg.get("scan_interval_minutes", 5))
+    interval = cfg.get("scan_interval_minutes", DEFAULT_INTERVAL_MINUTES)
     targets = plan_targets(rules, moment)
 
     lines = [
@@ -234,15 +256,17 @@ def cmd_announce(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------- probe
 def cmd_probe(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    hall_id = args.hall or (cfg.get("venue") or {}).get("hall_id", 54)
-    client = build_client(cfg, require_cookie=not args.anonymous)
-
-    if client is None:
-        print("！未提供 EHALL_COOKIE，仅做未登录探测（验证网络与 WAF）\n")
-    else:
-        print(f"已装载 Cookie（长度 {len(_env('EHALL_COOKIE') or '')}），逐日拉取 list-page\n")
-
-    results = probe(client, hall_id, out_dir=args.out, days=args.days, sleep_between=args.sleep)
+    venue = cfg.get("venue", {})
+    hall_id = args.hall or venue.get("hall_id", 54)
+    client = None if args.anonymous else build_client(cfg)
+    print("匿名探测，仅检查网络连通性" if args.anonymous else "逐日查询场地余量")
+    results = probe(
+        client, hall_id, out_dir=args.out, days=args.days, sleep_between=args.sleep,
+        page_size=venue.get("page_size", 20), available_status=venue.get("available_status", AVAILABLE_STATUS),
+    )
+    if args.anonymous:
+        print(f"共探测 {len(results)} 天，收到 {sum('http' in r for r in results)} 次 HTTP 响应。")
+        return 0
 
     usable = [r for r in results if r.get("available")]
     print(f"\n共探测 {len(results)} 天，其中 {len(usable)} 天存在可约格子。")
@@ -306,17 +330,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     except SystemExit as exc:
         print(f"✗ {exc}")
         return 1
-    try:
-        rules = parse_schedule(cfg.get("schedule"))
-    except ValueError as exc:
-        print(f"✗ schedule 配置有误：{exc}")
-        return 1
+    rules = parse_schedule(cfg.get("schedule"))
     if not rules:
         print("✗ schedule 为空：请配置要盯的星期与时段")
         return 1
 
     active_hours = tuple(cfg.get("active_hours") or DEFAULT_ACTIVE_HOURS)
-    interval = int(cfg.get("scan_interval_minutes", 5))
+    interval = cfg.get("scan_interval_minutes", DEFAULT_INTERVAL_MINUTES)
     moment = _resolve_now(args.now)
 
     print(f"✓ 配置可解析：{config_path}")
@@ -328,7 +348,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"  {today} 会查：{describes_targets(targets) if targets else '（本周已无目标，不会发请求）'}")
 
     per_day = daily_runs(active_hours, interval)
-    per_month = monthly_minutes(active_hours, interval)
+    per_month = monthly_runs(active_hours, interval)
     print(f"  查询间隔：{interval} 分钟 → {per_day} 次/天")
     print(f"  cron-job.org 计划：{cron_expression(active_hours, interval, utc=False)}（时区 Asia/Shanghai）")
     print("  请人工核对外部调度器；check 不读取或修改 cron-job.org 配置。")
@@ -360,24 +380,17 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------- 工具
-def _heartbeat(moment: datetime, in_window: bool, active_hours) -> None:
-    """把每次运行写进 GitHub Actions 的 job summary，不推送、不耗额度。
-
-    Actions 页面能直接看到"今天几点跑过几次"，用来判断调度是否正常。
-    """
+def _write_summary(moment: datetime, active_hours, result: str) -> None:
+    """仅向 Actions 摘要写入本轮结果，不附加接口原文。"""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
-    line = (
-        f"- {moment.strftime('%Y-%m-%d %H:%M')} "
-        f"{'✅ 窗口内' if in_window else '⏸ 窗口外'} "
-        f"({active_hours[0]}-{active_hours[1]})\n"
-    )
+    line = f"- 北京时间 {moment:%Y-%m-%d %H:%M}（窗口 {active_hours[0]}–{active_hours[1]}） · {result}\n"
     try:
         with open(summary_path, "a", encoding="utf-8") as handle:
             handle.write(line)
     except OSError:
-        pass
+        log.warning("无法写入 Actions 摘要")
 
 
 def _send_notice(notifier, title: str, body: str, url=None) -> bool:
@@ -409,19 +422,6 @@ def _start_notice_if_needed(cfg, notifier, state, rules, targets, moment) -> Non
     )
     if _send_notice(notifier, "▶️ 场地监控已启动", body, notify_cfg.get("detail_url")):
         state.started_on = today
-
-
-def _filter_slots(slots: list[Slot], resource_ids: list[str], moment: datetime) -> list[Slot]:
-    """按资源下钻 + 剔除已经开始的时段。"""
-    kept = slots
-    if resource_ids:
-        kept = [s for s in kept if s.resource_id.split("#", 1)[0] in resource_ids]
-        log.info("资源过滤 %s：%d → %d 格", resource_ids, len(slots), len(kept))
-    before = len(kept)
-    kept = drop_started(kept, moment)
-    if before != len(kept):
-        log.info("剔除已开始的时段：%d → %d 格", before, len(kept))
-    return kept
 
 
 def _announce_schedule(notifier, rules, moment: datetime) -> bool:

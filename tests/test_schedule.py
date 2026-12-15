@@ -4,7 +4,6 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from src.schedule import (
-    FREE_MINUTES_PER_MONTH,
     Rule,
     Target,
     cron_expression,
@@ -13,7 +12,7 @@ from src.schedule import (
     describes_targets,
     fingerprint,
     format_windows,
-    monthly_minutes,
+    monthly_runs,
     parse_schedule,
     plan_targets,
     runs_per_hour,
@@ -154,6 +153,20 @@ def test_plan_targets_merges_same_date_and_dedupes_windows():
     assert targets[0].windows == ((time(14, 0), time(15, 0)), (time(20, 0), time(21, 0)))
 
 
+def test_plan_targets_drops_only_ended_windows_in_beijing():
+    rules = parse_schedule([
+        {"weekday": 1, "time_windows": ["12:00-14:00", "14:00-16:00"]},
+        {"weekday": 2, "time_windows": ["12:00-14:00"]},
+    ])
+    targets = plan_targets(rules, datetime.fromisoformat("2026-11-02T06:00:00+00:00"))
+    assert targets == [
+        Target(date(2026, 11, 2), ((time(14), time(16)),)),
+        Target(date(2026, 11, 3), ((time(12), time(14)),)),
+    ]
+    assert plan_targets(rules, moment("2026-11-02T16:00:00")) == targets[1:]
+    assert plan_targets(rules, moment("2026-11-03T14:00:00")) == []
+
+
 def test_plan_targets_sorted_by_date():
     rules = parse_schedule(
         [{"weekday": 6, "time_windows": ["14:00-15:00"]}, {"weekday": 1, "time_windows": ["20:00-21:00"]}]
@@ -200,7 +213,7 @@ def test_fingerprint_changes_only_with_schedule():
     assert len(fingerprint(a)) == 16
 
 
-# ------------------------------------------------------------------ cron 与额度
+# ------------------------------------------------------------------ cron 与运行次数
 def test_cron_expression_from_window_and_interval():
     assert cron_expression(("09:00", "22:00"), 15) == "*/15 1-13 * * *"
     assert cron_expression(("14:00", "22:00"), 5) == "*/5 6-13 * * *"
@@ -222,17 +235,11 @@ def test_window_hours():
     assert window_hours(("14:00", "22:00")) == 8
 
 
-def test_daily_and_monthly_budget():
-    # GitHub 按 job 取整到 1 分钟，所以次数就是分钟数
+def test_daily_and_monthly_runs():
+    assert daily_runs() == 156
+    assert monthly_runs() == 4836
     assert daily_runs(("09:00", "22:00"), 15) == 52
-    assert monthly_minutes(("09:00", "22:00"), 15) == 1612
-    assert monthly_minutes(("09:00", "22:00"), 12) == 2015  # 会超
-
-
-def test_fifteen_minutes_is_the_densest_safe_step():
-    """13 小时窗口下，*/15 是不超 2000 分钟的最密整步长。"""
-    safe = [n for n in range(1, 60) if monthly_minutes(("09:00", "22:00"), n) <= FREE_MINUTES_PER_MONTH]
-    assert min(safe) == 15
+    assert monthly_runs(("09:00", "22:00"), 15) == 1612
 
 
 def test_interval_is_validated():

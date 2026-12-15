@@ -301,9 +301,9 @@ def test_render_merges_courts_of_same_span():
     hits = [make_hit(day, 18, name="1号场", rid="156#1"), make_hit(day, 18, name="2号场", rid="156#2")]
     title, body = cli.render_message(hits, 54, cli.now(), None)
 
-    assert "周四的18:00-19:00等有多个空场" in title
-    assert "18:00-19:00 · 2 块（**1号场**、**2号场**）" in body
-    assert "场馆 54" in body
+    assert "周四 18:00–19:00 等 2 个新增空场" in title
+    assert "18:00–19:00　**1号场**、**2号场**" in body
+    assert "11 月 5 日 · 周四" in body
 
 
 def test_render_sorts_courts_numerically():
@@ -321,7 +321,7 @@ def test_render_caps_items_and_reports_remainder():
     hits = [make_hit(day, hour, name=f"{hour}号场", rid=f"156#{hour}") for hour in range(12)]
     title, body = cli.render_message(hits, 54, cli.now(), None, max_items=5)
 
-    assert "周四的00:00-01:00等有多个空场" in title
+    assert "周四 00:00–01:00 等 12 个新增空场" in title
     assert "另有 7 个时段未列出" in body
 
 
@@ -334,3 +334,10 @@ def test_render_empty_hits():
 def test_court_key_sorts_by_leading_number():
     names = ["10号场", "2号场", "1号场", "未知场地"]
     assert sorted(names, key=_court_key) == ["1号场", "2号场", "10号场", "未知场地"]
+
+
+def test_render_preserves_distinct_names_when_shortening_would_collide():
+    day = date(2026, 11, 5)
+    hits = [make_hit(day, 18, "1号塑胶场地", "156#1"), make_hit(day, 18, "1号场", "157#1")]
+    _, body = cli.render_message(hits, 54, cli.now(), None)
+    assert "**1号塑胶场地**" in body and "**1号场**" in body

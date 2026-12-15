@@ -1,4 +1,8 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from src import cli
 
 from src.availability import LIST_PAGE, probe
 
@@ -42,7 +46,7 @@ class StubClient:
 
 def test_probe_reports_each_day(tmp_path):
     client = StubClient(PAYLOAD)
-    results = probe(client, 54, out_dir=tmp_path, days=3, sleep_between=0)
+    results = probe(client, 54, out_dir=tmp_path, days=3, sleep_between=0, page_size=42)
 
     assert len(results) == 3
     assert all(record["cells"] == 2 for record in results)
@@ -52,6 +56,7 @@ def test_probe_reports_each_day(tmp_path):
     assert first["path"] == LIST_PAGE
     assert first["params"]["hall_id"] == 54
     assert first["params"]["p"] == 1
+    assert first["params"]["page_size"] == 42
 
 
 def test_probe_saves_only_first_day_payload(tmp_path):
@@ -65,3 +70,23 @@ def test_probe_records_errors_without_raising(tmp_path):
     results = probe(StubClient(RuntimeError("接口炸了")), 54, out_dir=tmp_path, days=2, sleep_between=0)
     assert len(results) == 2
     assert all("error" in record for record in results)
+
+
+def test_anonymous_probe_is_always_anonymous_and_paces_requests(tmp_path, monkeypatch, capsys):
+    config = tmp_path / "config.yaml"
+    config.write_text("venue: {hall_id: 54, page_size: 35}", encoding="utf-8")
+    monkeypatch.setenv("EHALL_COOKIE", "dummy")
+    monkeypatch.setattr(cli, "build_client", Mock(side_effect=AssertionError("不应构造登录客户端")))
+    get = Mock(return_value=SimpleNamespace(status_code=200))
+    pause = Mock()
+    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("src.availability._time_sleep", pause)
+    out = tmp_path / "out"
+    assert cli.main(["-c", str(config), "probe", "--anonymous", "--days", "3", "--out", str(out)]) == 0
+    assert get.call_count == 3 and pause.call_count == 2
+    for call in get.call_args_list:
+        assert call.kwargs["params"]["page_size"] == 35
+        assert "headers" not in call.kwargs and "cookies" not in call.kwargs
+    text = capsys.readouterr().out
+    assert text.count("HTTP 200") == 3 and "可约" not in text
+    assert not out.exists()

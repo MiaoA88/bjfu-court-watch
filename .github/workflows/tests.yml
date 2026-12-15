@@ -22,11 +22,11 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: |
-          pip install -r requirements-dev.txt
+        run: python -m pip install -r requirements-dev.txt
 
       - name: Run tests
         run: python -m pytest -q
 
       - name: Validate repository config
+        if: ${{ !cancelled() }}
         run: python -m src.cli check
